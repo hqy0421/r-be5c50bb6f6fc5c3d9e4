@@ -8,8 +8,10 @@ ServiceFederator projects an exported HTTP service from one cluster into other c
 - Every export update or withdrawal receives a new epoch. One immutable record is copied into independent per-peer outboxes.
 - A consumer accepts continuous per-source sequences. Receipt does not acknowledge delivery; the acknowledgement advances only after remote state, the multi-source decision, endpoint ownership, the import and its receipt commit together.
 - Compatible sources can share one projected endpoint. A withdrawal removes only that source's reference and deletes the endpoint after its final reference disappears.
+- When a withdrawal removes a name's last active source, the consumer reserves the name for a bounded window. A different source is deferred until it expires; the same source may rejoin early with a newer export epoch, and old or duplicate messages never cancel or extend the deadline.
 - Health leases include the source, service UID, export epoch, endpoint UID, instance generation and port name. An address reused by a new process cannot inherit an old result.
 - The version 1 fixed-import database remains executable input. Opening it with the current server migrates source ownership and emits one migration receipt per original source.
+- Name reservations are durable in SQLite with an absolute deadline, so a process restart or repeated withdrawal cannot lengthen the window, and unrelated imports are never disturbed.
 
 ## Run the topology
 
@@ -28,6 +30,8 @@ GET  /v1/services
 GET  /v1/outbox/{peer}
 GET  /v1/imports
 GET  /v1/imports/{namespace}/{name}
+GET  /v1/holds
+GET  /v1/holds/{namespace}/{name}
 GET  /v1/receipts
 GET  /v1/audit
 ```
@@ -66,7 +70,7 @@ curl -fsS -X DELETE -H 'Content-Type: application/json' \
   http://127.0.0.1:18080/v1/exports/catalog-uid
 ```
 
-The consumer records a `withdrawn` receipt after recalculating remaining sources. The import disappears only when no compatible source remains.
+The consumer records a `withdrawn` receipt after recalculating remaining sources. The import disappears only when no compatible source remains. When the withdrawal removes the **last** active source, the consumer also reserves the name for a bounded window (`held` receipt): a different source arriving under that name is deferred until the reservation expires, while the same source may rejoin immediately with a newer export epoch (`reclaimed`). After expiry, a waiting source takes over with a `takeover` receipt. See [docs/architecture.md](docs/architecture.md#name-reservations) for the full rules.
 
 ### Recover from an interrupted projection
 
@@ -84,7 +88,7 @@ go run ./cmd/legacy-fixture -db var/legacy-v1.db -cluster consumer-legacy
 go run ./cmd/servicefederator -db var/legacy-v1.db -cluster consumer-legacy -listen :18095
 ```
 
-The server upgrades the file in place to schema version 3, creates remote source records and endpoint reference rows, and retains a `legacy_migrated` receipt for each source. Opening the file with another cluster ID is rejected.
+The server upgrades the file in place to schema version 4, creates remote source records and endpoint reference rows, and retains a `legacy_migrated` receipt for each source. Opening the file with another cluster ID is rejected.
 
 ## Verification
 

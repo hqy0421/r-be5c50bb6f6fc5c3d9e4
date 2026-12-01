@@ -81,6 +81,8 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/imports/{namespace}/{name}", a.getImport)
 	mux.HandleFunc("POST /v1/imports/{namespace}/{name}/probe", a.probeImport)
 	mux.HandleFunc("GET /v1/receipts", a.receipts)
+	mux.HandleFunc("GET /v1/holds", a.listHolds)
+	mux.HandleFunc("GET /v1/holds/{namespace}/{name}", a.getHold)
 	mux.HandleFunc("GET /v1/audit", a.audit)
 	mux.HandleFunc("GET /v1/faults", a.getFaults)
 	mux.HandleFunc("PUT /v1/faults", a.putFaults)
@@ -294,6 +296,22 @@ func (a *App) probeImport(w http.ResponseWriter, r *http.Request) {
 }
 func (a *App) receipts(w http.ResponseWriter, r *http.Request) {
 	value, err := a.Projection.Receipts(r.Context(), intQuery(r, "limit", 100))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) listHolds(w http.ResponseWriter, r *http.Request) {
+	value, err := a.Store.ListHolds(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) getHold(w http.ResponseWriter, r *http.Request) {
+	value, err := a.Store.Hold(r.Context(), store.ServiceKey{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")})
 	if err != nil {
 		writeError(w, err)
 		return

@@ -44,7 +44,9 @@ func TestTwoProcessPublishSyncProjectAndWithdraw(t *testing.T) {
 	if err := json.Unmarshal(receipts, &values); err != nil {
 		t.Fatal(err)
 	}
-	if len(values) < 2 || values[0].Kind != "withdrawn" {
+	// A lone source withdrawal empties the name, so the consumer records a
+	// held receipt and reserves the name instead of letting it be taken over.
+	if len(values) < 2 || values[0].Kind != "held" {
 		t.Fatalf("withdrawal receipt missing: %+v", values)
 	}
 	_, outboundAck, _, err := producerStore.PeerWatermarks(ctx, "consumer")

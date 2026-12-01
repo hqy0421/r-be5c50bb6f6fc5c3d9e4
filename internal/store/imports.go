@@ -81,6 +81,12 @@ func (s *Store) Import(ctx context.Context, key ServiceKey) (Import, error) {
 		}
 		imported.Endpoints = append(imported.Endpoints, endpoint)
 	}
+	if hold, err := holdTx(ctx, s.db, key); err != nil {
+		return Import{}, err
+	} else if hold != nil {
+		hold.Expired = !hold.Live(s.now())
+		imported.Hold = hold
+	}
 	return imported, nil
 }
 
@@ -262,7 +268,8 @@ func (s *Store) Summary(ctx context.Context) (StateSummary, error) {
 	if err != nil {
 		return StateSummary{}, err
 	}
-	summary := StateSummary{ClusterID: s.clusterID, SchemaVersion: version, PendingOutbox: make(map[string]int), GeneratedAt: time.Now().UTC()}
+	now := s.now()
+	summary := StateSummary{ClusterID: s.clusterID, SchemaVersion: version, PendingOutbox: make(map[string]int), GeneratedAt: now}
 	queries := []struct {
 		query  string
 		target *int
@@ -273,17 +280,23 @@ func (s *Store) Summary(ctx context.Context) (StateSummary, error) {
 		{`SELECT COUNT(*) FROM imports`, &summary.Imports},
 		{`SELECT COUNT(DISTINCT endpoint_uid || ':' || instance_generation) FROM probes WHERE healthy=1 AND lease_until>?`, &summary.HealthyEndpoints},
 	}
+	queryArgs := []any{nil, nil, nil, nil, dbTime(now)}
 	for index, item := range queries {
 		var err error
-		if index == len(queries)-1 {
-			err = s.db.QueryRowContext(ctx, item.query, dbTime(time.Now().UTC())).Scan(item.target)
-		} else {
+		if queryArgs[index] == nil {
 			err = s.db.QueryRowContext(ctx, item.query).Scan(item.target)
+		} else {
+			err = s.db.QueryRowContext(ctx, item.query, queryArgs[index]).Scan(item.target)
 		}
 		if err != nil {
 			return StateSummary{}, fmt.Errorf("build state summary: %w", err)
 		}
 	}
+	holds, err := s.liveHoldCount(ctx, now)
+	if err != nil {
+		return StateSummary{}, err
+	}
+	summary.Holds = holds
 	rows, err := s.db.QueryContext(ctx, `SELECT peer_id,COUNT(*) FROM outbox WHERE acked_at IS NULL GROUP BY peer_id ORDER BY peer_id`)
 	if err != nil {
 		return StateSummary{}, err

@@ -46,7 +46,7 @@ func (a *Auditor) Run(ctx context.Context) (Report, error) {
 	defer tx.Rollback()
 	checks := []func(context.Context, *sql.Tx) ([]Finding, error){
 		checkOutboxWatermarks, checkInboxWatermarks, checkImportSources, checkOrphanEndpointSources,
-		checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkReceipts,
+		checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkReceipts, checkNameReservations,
 	}
 	for _, check := range checks {
 		findings, err := check(ctx, tx)
@@ -252,6 +252,47 @@ func checkReceipts(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
 			return nil, err
 		}
 		findings = append(findings, Finding{Code: "DUPLICATE_RECEIPT", Severity: SeverityWarning, Object: fmt.Sprintf("%s/%d", source, sequence), Detail: fmt.Sprintf("sequence has %d receipts", count)})
+	}
+	return findings, rows.Err()
+}
+
+// checkNameReservations cross-checks the name-reservation table against the
+// projected imports and the remote source view. A reservation that coexists
+// with a live import, or whose owning source is still actively exporting,
+// would indicate the key was over- or under-protected.
+func checkNameReservations(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT h.namespace,h.name,h.source_cluster,h.service_uid,h.hold_until
+		FROM name_holds h
+		LEFT JOIN imports i ON i.namespace=h.namespace AND i.name=h.name
+		LEFT JOIN remote_exports r ON r.source_cluster=h.source_cluster AND r.service_uid=h.service_uid
+		ORDER BY h.namespace,h.name`)
+	if err != nil {
+		return nil, fmt.Errorf("audit name reservations: %w", err)
+	}
+	defer rows.Close()
+	var findings []Finding
+	for rows.Next() {
+		var namespace, name, source, service, untilText string
+		if err := rows.Scan(&namespace, &name, &source, &service, &untilText); err != nil {
+			return nil, err
+		}
+		object := namespace + "/" + name
+		var importID string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM imports WHERE namespace=? AND name=?`, namespace, name).Scan(&importID); err == nil {
+			findings = append(findings, Finding{Code: "HOLD_WITH_LIVE_IMPORT", Severity: SeverityError, Object: object,
+				Detail: fmt.Sprintf("reservation by %s/%s coexists with import %s", source, service, importID)})
+		} else if err != sql.ErrNoRows {
+			return nil, fmt.Errorf("audit reservation import: %w", err)
+		}
+		var withdrawn bool
+		if err := tx.QueryRowContext(ctx, `SELECT withdrawn FROM remote_exports WHERE source_cluster=? AND service_uid=?`,
+			source, service).Scan(&withdrawn); err != nil && err != sql.ErrNoRows {
+			return nil, fmt.Errorf("audit reservation source: %w", err)
+		}
+		if !withdrawn {
+			findings = append(findings, Finding{Code: "HOLD_SOURCE_ACTIVE", Severity: SeverityWarning, Object: object,
+				Detail: fmt.Sprintf("reservation names %s/%s which is not withdrawn", source, service)})
+		}
 	}
 	return findings, rows.Err()
 }

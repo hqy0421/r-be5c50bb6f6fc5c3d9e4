@@ -172,11 +172,10 @@ func (s *Store) migrateLegacyV1(ctx context.Context) error {
 	}
 	sort.Strings(keyNames)
 	for _, name := range keyNames {
-		decision, err := reconcileTx(ctx, tx, keys[name], now)
+		decision, err := reconcileTx(ctx, tx, keys[name], now, nil, "migrated from fixed v1 import")
 		if err != nil {
 			return fmt.Errorf("reconcile migrated import %s: %w", name, err)
 		}
-		decision.Reason = "migrated from fixed v1 import"
 		if err := projectTx(ctx, tx, decision, now); err != nil {
 			return fmt.Errorf("project migrated import %s: %w", name, err)
 		}
@@ -225,6 +224,42 @@ func (s *Store) migrateV2ToV3(ctx context.Context) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit v2 migration: %w", err)
+	}
+	return nil
+}
+
+// migrateV3ToV4 adds the name-reservation table. The upgrade is additive and
+// leaves every existing import untouched, so established names survive the
+// schema change.
+func (s *Store) migrateV3ToV4(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin v3 migration: %w", err)
+	}
+	defer tx.Rollback()
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS name_holds (
+			namespace TEXT NOT NULL,
+			name TEXT NOT NULL,
+			source_cluster TEXT NOT NULL,
+			service_uid TEXT NOT NULL,
+			withdraw_epoch INTEGER NOT NULL,
+			hold_until TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			PRIMARY KEY(namespace, name)
+		)`,
+		`CREATE INDEX IF NOT EXISTS name_holds_until_idx ON name_holds(hold_until)`,
+	}
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("upgrade v3 schema: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version=4`); err != nil {
+		return fmt.Errorf("set schema version 4: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit v3 migration: %w", err)
 	}
 	return nil
 }

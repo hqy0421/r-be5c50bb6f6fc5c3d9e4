@@ -288,8 +288,33 @@ type Decision struct {
 	Ports           []PortContract      `json:"ports"`
 	Endpoints       []ProjectedEndpoint `json:"endpoints"`
 	Reason          string              `json:"reason"`
-	CreatedAt       time.Time           `json:"created_at"`
+	// HoldingSource names the withdrawn source that owns a live name
+	// reservation, and HoldUntil is when that reservation expires. Both are
+	// empty when no reservation is in force.
+	HoldingSource string     `json:"holding_source,omitempty"`
+	HoldUntil     *time.Time `json:"hold_until,omitempty"`
+	// Reclaimed marks a decision where the holding source rejoined early with
+	// a legitimate newer export, cancelling the reservation.
+	Reclaimed bool      `json:"reclaimed,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
+
+// Hold is the durable reservation of a display key after its last active
+// source withdraws. It keeps a transiently failed source from being replaced
+// by a different source under the same name, while allowing that same
+// source to layer a legitimate newer export over the withdrawal.
+type Hold struct {
+	Key           ServiceKey `json:"key"`
+	SourceCluster string     `json:"source_cluster"`
+	ServiceUID    string     `json:"service_uid"`
+	WithdrawEpoch int64      `json:"withdraw_epoch"`
+	HoldUntil     time.Time  `json:"hold_until"`
+	CreatedAt     time.Time  `json:"created_at"`
+	// Expired is derived on read from HoldUntil versus the current time.
+	Expired bool `json:"expired"`
+}
+
+func (h Hold) Live(now time.Time) bool { return h.HoldUntil.After(now) }
 
 type ProjectedEndpoint struct {
 	UID                string   `json:"uid"`
@@ -305,8 +330,12 @@ type Import struct {
 	Ports            []PortContract     `json:"ports"`
 	Endpoints        []ImportedEndpoint `json:"endpoints"`
 	Sources          []string           `json:"sources"`
-	CreatedAt        time.Time          `json:"created_at"`
-	UpdatedAt        time.Time          `json:"updated_at"`
+	// Hold reports the reservation protecting this key, if one is active.
+	// It is informational: the absence of an import beside a live Hold means
+	// the name is reserved but not currently projected.
+	Hold      *Hold     `json:"hold,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type ImportedEndpoint struct {
@@ -361,6 +390,7 @@ type StateSummary struct {
 	PendingOutbox    map[string]int `json:"pending_outbox"`
 	PendingInbox     int            `json:"pending_inbox"`
 	Imports          int            `json:"imports"`
+	Holds            int            `json:"holds"`
 	HealthyEndpoints int            `json:"healthy_endpoints"`
 	GeneratedAt      time.Time      `json:"generated_at"`
 }

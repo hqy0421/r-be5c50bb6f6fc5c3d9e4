@@ -14,14 +14,22 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 3
+const currentSchemaVersion = 4
+
+// defaultWithdrawalHold is how long a display key stays reserved after its
+// last active source withdraws. It bounds the window in which an unqualified
+// takeover may occur while still giving a transiently failed source time to
+// recover. It never extends on restart or a repeated withdrawal.
+const defaultWithdrawalHold = 2 * time.Minute
 
 type Store struct {
-	db        *sql.DB
-	clusterID string
-	path      string
-	mu        sync.RWMutex
-	closed    bool
+	db           *sql.DB
+	clusterID    string
+	path         string
+	withdrawHold time.Duration
+	clock        func() time.Time
+	mu           sync.RWMutex
+	closed       bool
 }
 
 func Open(ctx context.Context, path, clusterID string) (*Store, error) {
@@ -53,7 +61,7 @@ func Open(ctx context.Context, path, clusterID string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	store := &Store{db: db, clusterID: clusterID, path: path}
+	store := &Store{db: db, clusterID: clusterID, path: path, withdrawHold: defaultWithdrawalHold, clock: time.Now}
 	if err := store.migrate(ctx); err != nil {
 		db.Close()
 		return nil, err
@@ -87,6 +95,41 @@ func (s *Store) Close() error {
 func (s *Store) DB() *sql.DB       { return s.db }
 func (s *Store) ClusterID() string { return s.clusterID }
 func (s *Store) Path() string      { return s.path }
+
+// SetWithdrawalHold overrides the name reservation duration. It is intended
+// for tests and operators; a non-positive value restores the default.
+func (s *Store) SetWithdrawalHold(value time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if value <= 0 {
+		value = defaultWithdrawalHold
+	}
+	s.withdrawHold = value
+}
+
+// SetClock overrides the store clock, letting tests expire a reservation
+// without sleeping. A nil value restores the wall clock.
+func (s *Store) SetClock(clock func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if clock == nil {
+		clock = time.Now
+	}
+	s.clock = clock
+}
+
+func (s *Store) now() time.Time {
+	s.mu.RLock()
+	clock := s.clock
+	s.mu.RUnlock()
+	return clock().UTC()
+}
+
+func (s *Store) holdDuration() time.Duration {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.withdrawHold
+}
 
 func (s *Store) SchemaVersion(ctx context.Context) (int, error) {
 	if err := s.ensureOpen(); err != nil {
@@ -130,6 +173,12 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	if version == 2 {
 		if err := s.migrateV2ToV3(ctx); err != nil {
+			return err
+		}
+		version = 3
+	}
+	if version == 3 {
+		if err := s.migrateV3ToV4(ctx); err != nil {
 			return err
 		}
 	}
@@ -328,6 +377,17 @@ var currentSchemaStatements = []string{
 		created_at TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS receipts_source_idx ON receipts(source_cluster, sequence, id)`,
+	`CREATE TABLE IF NOT EXISTS name_holds (
+		namespace TEXT NOT NULL,
+		name TEXT NOT NULL,
+		source_cluster TEXT NOT NULL,
+		service_uid TEXT NOT NULL,
+		withdraw_epoch INTEGER NOT NULL,
+		hold_until TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		PRIMARY KEY(namespace, name)
+	)`,
+	`CREATE INDEX IF NOT EXISTS name_holds_until_idx ON name_holds(hold_until)`,
 }
 
 func compactSQL(value string) string {
